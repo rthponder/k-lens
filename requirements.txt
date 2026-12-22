@@ -1,0 +1,9 @@
+torch
+torchvision
+pillow
+numpy
+scikit-learn
+joblib
+tqdm
+pybind11
+streamlit
