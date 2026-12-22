@@ -78,11 +78,23 @@ class FeatureExtractor:
         """Extract a single query image vector (applies PCA if loaded)."""
         img = Image.open(image_path).convert("RGB")
         tensor = self.preprocess(img).unsqueeze(0).to(self.device)
-        vec = self.model(tensor).cpu().numpy().astype(np.float32)
-        vec = l2_normalize(vec)
+        vec = l2_normalize(self.model(tensor).cpu().numpy().astype(np.float32))
         if self.pca is not None:
             vec = l2_normalize(self.pca.transform(vec).astype(np.float32))
         return vec[0]
+
+    @torch.no_grad()
+    def extract_single_pair(
+        self, image_path: str | Path
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (vec_16d, vec_768d) in a single ViT forward pass."""
+        img = Image.open(image_path).convert("RGB")
+        tensor = self.preprocess(img).unsqueeze(0).to(self.device)
+        raw = l2_normalize(self.model(tensor).cpu().numpy().astype(np.float32))
+        if self.pca is None:
+            raise RuntimeError("PCA model must be loaded to produce reduced vectors.")
+        reduced = l2_normalize(self.pca.transform(raw).astype(np.float32))
+        return reduced[0], raw[0]
 
 
 def build_feature_store(
@@ -118,6 +130,7 @@ def build_feature_store(
         f"to {n_components}D ({explained:.1f}% variance retained)"
     )
 
+    np.save(out_root / "raw_embeddings.npy", raw_embeddings)
     np.save(out_root / "embeddings.npy", reduced)
     joblib.dump(pca, out_root / "pca.joblib")
 
