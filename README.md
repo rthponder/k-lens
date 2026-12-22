@@ -6,7 +6,7 @@ I built this to explore how image search works under the hood—specifically, ho
 
 ---
 
-## How It Works (in Plain English)
+## How It Works
 
 If you try to search 105,000 images by comparing every pixel of your photo against every other photo, it's both slow and inaccurate (shifting a photo slightly changes almost every pixel). Instead, `k-lens` breaks the problem into three simple steps:
 
