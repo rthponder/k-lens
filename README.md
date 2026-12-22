@@ -1,98 +1,109 @@
 # k-lens
 
-Two-stage **k-NN image similarity search** powered by **ViT-B/16** embeddings, a **custom C++17 R-tree spatial index** (`pybind11`), and **memory-mapped 768-D cosine reranking**—scaled to **105,000 STL-10 images** with sub-millisecond retrieval.
+**k-lens** is a visual search project: you upload an image, and it finds the $k$ most similar images from a collection of **105,000 photos** in under a millisecond.
 
-## Architecture
+I built this to explore how image search works under the hood—specifically, how to represent images as numbers and organize them in a custom C++ spatial index (an **R-tree**) so we don't have to compare a new photo against every single image in the dataset one by one.
 
-1. **Feature Extraction (`src/extract.py`, `src/extract_105k.py`)**
-   - Extracts 768-D `[CLS]` embeddings using `torchvision`'s pretrained `ViT-B/16` (Apple Silicon MPS / CUDA accelerated).
-   - L2-normalizes vectors so Euclidean distance is monotonically equivalent to cosine similarity ($\Vert{}u - v\Vert{}_2^2 = 2(1 - \cos(u, v))$).
-   - Compresses to 16-D via randomized PCA for compact spatial indexing while storing the full 768-D vectors on disk as a memory-mapped array (`raw_embeddings.npy`).
-2. **Stage 1 — Custom C++17 R-Tree Engine (`cpp/rtree.hpp`, `cpp/bindings.cpp`)**
-   - **Flat arena node storage** (`std::vector<Node>` indexed by `int` IDs) for cache locality and direct binary persistence (`save` / `load`).
-   - **Margin-based quadratic splitting** (sum of MBR edge lengths instead of raw hypervolume, preventing floating-point underflow in 16D).
-   - **Hjaltason–Samet best-first k-NN search** using a min-heap with live telemetry (`nodes_visited`, `dist_computations`, `pruning_ratio`).
-3. **Stage 2 — Memory-Mapped 768-D Reranking (`src/retriever.py`)**
-   - Fetches the top-$M$ candidates from the C++ R-tree in 16-D space, pages only those $M$ rows from `raw_embeddings.npy` (`mmap_mode="r"`), and reranks by exact 768-D cosine similarity.
-4. **Interactive Search UI (`app.py`)**
-   - Streamlit app to upload any image or sample unseen STL-10 queries, toggle Stage-2 reranking, tune $k$ and candidate pool $M$, and inspect live latency, speedup, and pruning stats. Unlabeled STL-10 matches are lazy-read directly from `unlabeled_X.bin` via `np.memmap`.
+---
 
-## Benchmarks (STL-10, 50 Unseen Test Queries)
+## How It Works (in Plain English)
 
-### 1. Labeled Split — 5,000 Images (509 R-tree nodes, 16-D PCA: 38.2% variance)
-- **Index build + serialization:** `8.2 ms` | **Avg query embedding (ViT-B/16 + PCA):** `28.32 ms`
+If you try to search 105,000 images by comparing every pixel of your photo against every other photo, it's both slow and inaccurate (shifting a photo slightly changes almost every pixel). Instead, `k-lens` breaks the problem into three simple steps:
 
-**Stage-1 C++ R-Tree vs. 16-D NumPy Brute-Force**
+1. **Turning images into numerical "fingerprints"**
+   We pass each image through a pretrained vision model (**ViT-B/16**), which summarizes what's in the picture (a dog, an airplane, a ship, etc.) as a list of 768 numbers. Visually similar images end up with similar fingerprints.
 
-| $k$ | Precision@$k$ | Exact vs. Brute | R-Tree Mean (p95) | 16-D Brute Mean | Speedup | Nodes Pruned (Avg Dist Calcs) |
-|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 96.0% | 50 / 50 | 0.022 ms (0.037 ms) | 0.346 ms | **15.89x** | 94.5% (187 / 5,000) |
-| **5** | 95.6% | 50 / 50 | 0.024 ms (0.038 ms) | 0.204 ms | **8.65x** | 93.1% (245 / 5,000) |
-| **10** | 95.2% | 50 / 50 | 0.026 ms (0.042 ms) | 0.146 ms | **5.66x** | 92.6% (268 / 5,000) |
+2. **Organizing the fingerprints so we can skip most of them (C++ R-tree)**
+   Searching through 768 numbers for every image still gets slow as datasets grow. To make lookup fast, we compress each 768-number fingerprint down to a compact **16-number summary** (using PCA) and store those summaries in a custom **C++ R-tree**.
+   You can think of an R-tree like a nested map of boxes: if a box of images is far away from your query photo, we skip the entire box without checking the images inside it. In practice, this lets us skip over **90%** of the dataset on every search.
 
-**Two-Stage Retrieve & Rerank ($k=5, M=50$)**
+3. **Double-checking the shortlist (Two-Stage Search)**
+   Compressing 768 numbers down to 16 is great for speed, but it loses some fine visual detail. So instead of stopping at 16 numbers, `k-lens` asks the R-tree for a quick shortlist of the **50 closest candidates**, and then re-checks just those 50 images using their full **768-number fingerprints** (loaded on demand from disk to keep memory usage low). That gives us the best of both worlds: the speed of a compact index and much closer visual matches.
 
-| Strategy | Precision@5 | Recall@5 vs. 768-D Oracle | Mean Latency | Speedup vs. 768-D Brute |
-|---|---:|---:|---:|---:|
-| 16-D R-Tree only | 95.6% | 16.0% | 0.025 ms | 13.8x |
-| **Two-Stage ($M=50 \to$ 768-D)** | **95.2%** | **70.8% (4.4x lift)** | **0.086 ms** (0.024 + 0.062 ms) | **4.0x** |
-| 768-D Brute-Force (Oracle) | 95.2% | 100.0% | 0.344 ms | 1.0x |
+---
 
-### 2. Full Scale — 105,000 Images (5k train + 100k unlabeled, 10,676 nodes, 16-D PCA: 23.7% variance)
-- **Index build + serialization:** `267.8 ms` | **Avg nodes pruned:** `90.7%`
+## What I Measured (STL-10 Dataset)
 
-| Strategy ($k=5$) | Recall@5 vs. 768-D Oracle | Mean Latency | Speedup vs. 768-D Brute |
-|---|---:|---:|---:|
-| 16-D R-Tree only | 24.0% | 1.035 ms | 4.2x |
-| **Two-Stage ($M=50 \to$ 768-D)** | **47.2%** | **0.944 ms** (0.841 + 0.103 ms) | **4.7x** |
-| 768-D Brute-Force (Oracle) | 100.0% | 4.396 ms | 1.0x |
+I tested `k-lens` on **50 unseen test photos** from the STL-10 dataset (10 everyday categories like airplanes, birds, cars, cats, dogs, and ships) at two scales:
 
-## Quickstart
+### 1. 5,000 Labeled Images
+- **Index build time:** `8.2 ms` (509 tree nodes)
+- **Accuracy:** **95.6% Precision@5** (on average, nearly all 5 returned matches belong to the same category as the uploaded photo)
+- **Speed:** **0.024 ms** per R-tree search—**8.65x faster** than checking all 5,000 compressed vectors one by one, while skipping **93.1%** of the tree and returning the exact same top-5 results (`50/50` exact match)
+- **Effect of the 768-number double-check (reranking):** Checking a shortlist of 50 candidates with the full 768-number fingerprints lifted agreement with an exhaustive 768-number search from **16.0% → 70.8%**, while staying **4.0x faster** (`0.086 ms` vs. `0.344 ms`)
+
+### 2. Full Scale — 105,000 Images (5,000 labeled + 100,000 unlabeled)
+- **Index build time:** `267.8 ms` (10,676 tree nodes)
+- **Speed & Pruning:** **0.944 ms** total search time (`0.841 ms` R-tree shortlist + `0.103 ms` 768-number rerank)—**4.7x faster** than scanning all 105,000 full fingerprints (`4.396 ms`), skipping **90.7%** of the tree
+- **Match quality:** Reranking the top-50 shortlist nearly doubled agreement with an exhaustive 768-number scan (**24.0% → 47.2%** Recall@5)
+
+*(Note: Converting a newly uploaded image into its fingerprint with the vision model takes ~28 ms on Apple Silicon; the sub-millisecond times above measure the search step itself.)*
+
+---
+
+## Trying It Out Locally
+
+If you'd like to run `k-lens` on your own machine (tested on macOS with Python 3.11 and Apple Clang):
 
 ```bash
-# 1. Install dependencies
+# 1. Install Python dependencies
 pip install -r requirements.txt
 
-# 2. Compile the C++17 R-tree extension (macOS)
+# 2. Compile the C++ R-tree module
 clang++ -O3 -Wall -shared -std=c++17 -undefined dynamic_lookup \
   $(python -m pybind11 --includes) -Icpp \
   cpp/bindings.cpp \
   -o rtree_cpp$(python -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
 
-# 3. Download STL-10 (train + unlabeled + 50 held-out test queries)
+# 3. Download the STL-10 dataset (5,000 train + 100,000 unlabeled + 50 test queries)
 python src/download_dataset.py
 
-# 4. Extract ViT-B/16 + 16-D PCA features (pick 5k or full 105k)
-python src/extract.py                  # 5,000 labeled images (~1 min)
+# 4. Extract image fingerprints (pick either the quick 5k set or the full 105k set)
+python src/extract.py                     # 5,000 images (~1 min)
 # OR:
-PYTHONPATH=. python src/extract_105k.py  # 105,000 images (~20 min on MPS)
+PYTHONPATH=. python src/extract_105k.py   # 105,000 images (~20 min on Apple Silicon)
 
-# 5. Build & verify the C++ R-tree index
+# 5. Build the C++ R-tree index
 PYTHONPATH=. python src/build_index.py
 
-# 6. Run benchmarks
-PYTHONPATH=. python src/evaluate.py      # 16-D R-tree vs. brute-force
-PYTHONPATH=. python src/eval_rerank.py   # Two-Stage vs. 768-D oracle
+# 6. (Optional) Run the benchmark scripts
+PYTHONPATH=. python src/evaluate.py
+PYTHONPATH=. python src/eval_rerank.py
 
-# 7. Launch the Streamlit UI
+# 7. Launch the web interface
 python -m streamlit run app.py
 ```
 
-## Project Structure
+Once the app opens in your browser, you can upload any photo from your computer—or click **"Try random unseen test image"**—and toggle Stage-2 reranking or adjust $k$ to see how the matches and timings change live.
+
+---
+
+## Project Layout
 
 ```text
 k-lens/
 ├── cpp/
-│   ├── rtree.hpp              # C++17 R-tree (MBR, quadratic split, best-first k-NN, persistence)
-│   └── bindings.cpp           # pybind11 NumPy bindings
+│   ├── rtree.hpp              # Custom C++17 R-tree implementation and disk save/load
+│   └── bindings.cpp           # Bridge connecting the C++ R-tree to Python (pybind11)
 ├── src/
-│   ├── download_dataset.py    # STL-10 dataset & held-out query preparation
-│   ├── extract.py             # ViT-B/16 + 16-D PCA extraction (5k labeled split)
-│   ├── extract_105k.py        # Batched DataLoader extraction for 105k images (memmap)
-│   ├── build_index.py         # C++ R-tree build, serialization & exactness check
-│   ├── retriever.py           # Reusable Two-Stage Retrieve & Rerank engine
-│   ├── evaluate.py            # Unseen-query Precision@k, latency & pruning benchmark
-│   └── eval_rerank.py         # Two-Stage vs. 768-D oracle Recall@k benchmark
-├── app.py                     # Streamlit upload & search UI (105k memmap-backed)
-└── requirements.txt
+│   ├── download_dataset.py    # Downloads and prepares STL-10 images
+│   ├── extract.py             # Image fingerprint extraction (5,000 labeled images)
+│   ├── extract_105k.py        # Batched extraction for all 105,000 images
+│   ├── build_index.py         # Builds the R-tree index and checks exactness
+│   ├── retriever.py           # Two-stage search engine (R-tree shortlist + 768-D rerank)
+│   ├── evaluate.py            # Accuracy, speed, and pruning benchmarks
+│   └── eval_rerank.py         # Compares 16-D search vs. two-stage reranking
+├── app.py                     # Interactive Streamlit web app
+└── requirements.txt           # Python dependencies
 ```
+
+---
+
+## Ideas for Future Improvements
+
+This is an ongoing learning project—a few things I'd like to explore next:
+- **Bulk-loading the R-tree (STR)** to pack bounding boxes even more tightly and speed up 105k-image searches further.
+- **Comparing against FAISS** across different compression sizes (4D to 64D) to visualize where R-trees shine and where high-dimensional overlap takes over.
+- **Wrapping the engine in a lightweight API** (FastAPI + Docker) with automated tests.
+
+Thanks for taking a look! Feedback, suggestions, and questions are always welcome.
